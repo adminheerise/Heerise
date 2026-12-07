@@ -376,6 +376,11 @@ class JobSimUser(Base):
     email = Column(String(255), nullable=False, unique=True, index=True)
     subscribed = Column(Boolean, nullable=False, default=False)
     terms_accepted_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    email_verified_at = Column(DateTime, nullable=True)
+    captcha_passed_at = Column(DateTime, nullable=True)
+    last_llm_at = Column(DateTime, nullable=True)
+    gate_issued_at = Column(DateTime, nullable=True)
+    token_version = Column(Integer, nullable=False, default=0, server_default="0")
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
@@ -422,7 +427,62 @@ class JobSimExploreCatalog(Base):
     source_query = Column(String(255), nullable=False, default="")
     career_json = Column(Text, nullable=False)
     slot_index = Column(Integer, nullable=False)
+    disabled_at = Column(DateTime, nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
     )
+
+
+class JobSimLlmUsage(Base):
+    """Per-user UTC-day LLM call counter (A1-b / A2: ~1 session/day)."""
+
+    __tablename__ = "job_sim_llm_usage"
+    __table_args__ = (UniqueConstraint("user_id", "day_utc", name="uq_job_sim_llm_usage_day"),)
+
+    id = Column(String, primary_key=True, default=gen_uuid)
+    user_id = Column(
+        String, ForeignKey("job_sim_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    day_utc = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD
+    call_count = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+class JobSimRevocation(Base):
+    """Manual LLM revoke list (D16-b). No admin UI in D17-c MVP."""
+
+    __tablename__ = "job_sim_revocations"
+
+    id = Column(String, primary_key=True, default=gen_uuid)
+    user_id = Column(String, nullable=True, index=True)
+    email = Column(String(255), nullable=True, index=True)
+    reason = Column(String(255), nullable=False, default="")
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class JobSimOtpChallenge(Base):
+    """Email OTP before first LLM (D14-c)."""
+
+    __tablename__ = "job_sim_otp_challenges"
+
+    id = Column(String, primary_key=True, default=gen_uuid)
+    user_id = Column(
+        String, ForeignKey("job_sim_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    code_hash = Column(String(64), nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class JobSimAlertSent(Base):
+    """Dedup table so each alert rule fires at most once per day (F20-b)."""
+
+    __tablename__ = "job_sim_alert_sent"
+    __table_args__ = (UniqueConstraint("rule_key", "day_utc", name="uq_job_sim_alert_day"),)
+
+    id = Column(String, primary_key=True, default=gen_uuid)
+    rule_key = Column(String(80), nullable=False)
+    day_utc = Column(String(10), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

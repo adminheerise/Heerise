@@ -49,6 +49,12 @@ app.include_router(job_sim_ai.router, prefix=API_PREFIX)
 def startup() -> None:
     Base.metadata.create_all(bind=engine)
     try:
+        from .services.job_sim.migrate import ensure_job_sim_schema
+
+        ensure_job_sim_schema(engine)
+    except Exception:
+        pass
+    try:
         from .db import SessionLocal
         from .services.job_sim.seed import seed_explore_catalog_if_empty
 

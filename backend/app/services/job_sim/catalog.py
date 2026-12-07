@@ -8,6 +8,8 @@ from sqlalchemy.orm import Session
 
 from ...models import JobSimExploreCatalog
 from .direction import normalize_direction_key
+from .schema import sanitize_career_guide
+from .safety import contains_html_or_script
 
 
 def _row_payload(row: JobSimExploreCatalog) -> dict[str, Any]:
@@ -22,11 +24,16 @@ def _row_payload(row: JobSimExploreCatalog) -> dict[str, Any]:
     }
 
 
+def _active_filter():
+    return JobSimExploreCatalog.disabled_at.is_(None)
+
+
 def list_by_direction(db: Session, direction_key: str) -> list[dict[str, Any]]:
     key = normalize_direction_key(direction_key)
     rows = (
         db.query(JobSimExploreCatalog)
         .filter(JobSimExploreCatalog.direction_key == key)
+        .filter(_active_filter())
         .order_by(JobSimExploreCatalog.slot_index.asc())
         .all()
     )
@@ -36,6 +43,7 @@ def list_by_direction(db: Session, direction_key: str) -> list[dict[str, Any]]:
 def list_all(db: Session, limit: int = 48) -> list[dict[str, Any]]:
     rows = (
         db.query(JobSimExploreCatalog)
+        .filter(_active_filter())
         .order_by(JobSimExploreCatalog.updated_at.desc())
         .limit(max(1, min(100, limit)))
         .all()
@@ -54,6 +62,7 @@ def try_store_career(
     existing = (
         db.query(JobSimExploreCatalog)
         .filter(JobSimExploreCatalog.direction_key == key)
+        .filter(_active_filter())
         .order_by(JobSimExploreCatalog.slot_index.asc())
         .all()
     )
@@ -65,17 +74,25 @@ def try_store_career(
             "items": [_row_payload(r) for r in existing],
         }
 
-    projects = career.get("projects") or []
+    # Reject HTML/script in raw query/title before schema work
+    if contains_html_or_script(title) or contains_html_or_script(source_query):
+        return {"stored": False, "reason": "invalid_career", "direction_key": key, "items": []}
+
+    cleaned = sanitize_career_guide(career)
+    if not cleaned:
+        return {"stored": False, "reason": "invalid_career", "direction_key": key, "items": []}
+
+    projects = cleaned.get("projects") or []
     if not isinstance(projects, list) or len(projects) < 1:
         return {"stored": False, "reason": "invalid_career", "direction_key": key, "items": []}
 
     slot = len(existing) + 1
-    display = str(career.get("title") or title or source_query).strip()[:200]
+    display = str(cleaned.get("title") or title or source_query).strip()[:200]
     row = JobSimExploreCatalog(
         direction_key=key,
         display_title=display or key,
         source_query=(source_query or "")[:255],
-        career_json=json.dumps(career, ensure_ascii=False),
+        career_json=json.dumps(cleaned, ensure_ascii=False),
         slot_index=slot,
     )
     db.add(row)
@@ -95,15 +112,27 @@ def pick_fallback(db: Session, query: str) -> Optional[dict[str, Any]]:
     rows = list_by_direction(db, key)
     if rows:
         return rows[0]
-    # fuzzy: title contains token
     token = key.split("_")[0]
     if token and token != "unknown":
         hit = (
             db.query(JobSimExploreCatalog)
             .filter(JobSimExploreCatalog.direction_key.contains(token))
+            .filter(_active_filter())
             .order_by(JobSimExploreCatalog.slot_index.asc())
             .first()
         )
         if hit:
             return _row_payload(hit)
     return None
+
+
+def disable_catalog_item(db: Session, item_id: str) -> dict[str, Any]:
+    from datetime import datetime
+
+    row = db.get(JobSimExploreCatalog, item_id)
+    if row is None:
+        return {"ok": False, "reason": "not_found"}
+    if row.disabled_at is None:
+        row.disabled_at = datetime.utcnow()
+        db.commit()
+    return {"ok": True, "id": row.id, "disabled_at": row.disabled_at.isoformat() + "Z"}

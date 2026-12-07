@@ -14,6 +14,25 @@ function cleanText(val) {
     .trim();
 }
 
+function escapeHtml(val) {
+  if (val == null) return "";
+  return String(val)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/** Display helper: sanitize dashes then HTML-escape for innerHTML sinks. */
+function htmlText(val) {
+  const cleaned = cleanText(val);
+  if (typeof cleaned !== "string") {
+    return cleaned == null ? "" : escapeHtml(String(cleaned));
+  }
+  return escapeHtml(cleaned);
+}
+
 function deepCleanObject(obj) {
   if (typeof obj === "string") return cleanText(obj);
   if (Array.isArray(obj)) return obj.map(deepCleanObject);
@@ -65,44 +84,224 @@ function setJobSimToken(token, fullName) {
   } catch (e) {}
 }
 
+function detailCode(data) {
+  const d = data && data.detail;
+  if (!d) return "";
+  if (typeof d === "object" && d.code) return String(d.code);
+  return "";
+}
+
+function detailMessage(data, fallback) {
+  const d = data && data.detail;
+  if (typeof d === "string") return d;
+  if (d && d.message) return String(d.message);
+  if (d && d.reason) return String(d.reason);
+  if (Array.isArray(d)) return d.map(x => x.msg || JSON.stringify(x)).join(" ");
+  return fallback || "Request failed";
+}
+
+function showQuotaBanner(resetAt) {
+  let el = document.getElementById("jobSimQuotaBanner");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "jobSimQuotaBanner";
+    el.setAttribute("role", "status");
+    el.style.cssText = "position:sticky;top:0;z-index:50;background:#FFF7ED;border-bottom:1px solid #FDBA74;color:#9A3412;padding:10px 16px;text-align:center;font-size:0.95rem;";
+    const host = document.querySelector(".job-sim-shell") || document.body;
+    host.insertBefore(el, host.firstChild);
+  }
+  const when = resetAt ? String(resetAt) : "00:00 UTC tomorrow";
+  el.textContent = "Today's AI practice is used up. Come back after " + when + " (no upgrade required).";
+  el.hidden = false;
+}
+
+/* pending = { email, full_name, subscribed } for re-register (no token yet); omit for first-LLM verify. */
+async function promptOtpModal(pending) {
+  const resendPath = pending ? "/job-sim/register/resend" : "/job-sim/otp/request";
+  const resendBody = pending ? JSON.stringify({ email: pending.email }) : "{}";
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.style.cssText = "position:fixed;inset:0;background:rgba(2,42,58,0.45);z-index:100;display:flex;align-items:center;justify-content:center;padding:16px;";
+    overlay.innerHTML = `
+      <div class="card" style="max-width:420px;width:100%;">
+        <h3 class="section-title" style="margin-top:0;">Verify your email</h3>
+        <p class="section-desc">${pending
+          ? "This email is already registered. Enter the code we sent to " + htmlText(pending.email) + " to continue."
+          : "Enter the code we sent to unlock AI practice. Browsing presets stays free."}</p>
+        <input id="jsOtpCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="6-digit code" style="width:100%;margin:8px 0 12px;">
+        <p id="jsOtpErr" role="alert" style="color:var(--crimson);min-height:1.2em;margin:0 0 10px;"></p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <button type="button" class="btn-primary" id="jsOtpSubmit">Verify</button>
+          <button type="button" class="btn-secondary" id="jsOtpResend">Resend code</button>
+          <button type="button" class="btn-ghost" id="jsOtpCancel">Cancel</button>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+    const err = overlay.querySelector("#jsOtpErr");
+    const finish = (ok) => { overlay.remove(); resolve(ok); };
+    overlay.querySelector("#jsOtpCancel").onclick = () => finish(false);
+    overlay.querySelector("#jsOtpResend").onclick = async () => {
+      err.textContent = "";
+      try {
+        await jobSimFetch(resendPath, { method: "POST", body: resendBody });
+        err.textContent = "Code sent. Check your email.";
+        err.style.color = "var(--ink-secondary)";
+      } catch (ex) {
+        err.style.color = "var(--crimson)";
+        err.textContent = (ex && ex.message) || "Could not resend.";
+      }
+    };
+    overlay.querySelector("#jsOtpSubmit").onclick = async () => {
+      const code = overlay.querySelector("#jsOtpCode").value.trim();
+      err.style.color = "var(--crimson)";
+      err.textContent = "";
+      if (!code) { err.textContent = "Enter the code."; return; }
+      try {
+        const data = pending
+          ? await jobSimFetch("/job-sim/register/verify", {
+              method: "POST",
+              body: JSON.stringify({ email: pending.email, code, full_name: pending.full_name, subscribed: pending.subscribed })
+            })
+          : await jobSimFetch("/job-sim/otp/verify", { method: "POST", body: JSON.stringify({ code }) });
+        if (data && data.gate_token) setJobSimToken(data.gate_token, data.full_name || (pending && pending.full_name));
+        finish(true);
+      } catch (ex) {
+        err.textContent = (ex && ex.message) || "Invalid code.";
+      }
+    };
+  });
+}
+
+/* Cloudflare Turnstile: tokens are single-use, so register and first LLM call each need one. */
+let captchaConfigPromise = null;
+function getCaptchaConfig() {
+  if (!captchaConfigPromise) {
+    captchaConfigPromise = fetch(jobSimApiBase() + "/job-sim/status", { credentials: "omit" })
+      .then(r => (r.ok ? r.json() : {}))
+      .then(s => ({ required: !!(s && s.captcha_required), siteKey: (s && s.captcha_site_key) || "" }))
+      .catch(() => ({ required: false, siteKey: "" }));
+  }
+  return captchaConfigPromise;
+}
+
+let turnstileScriptPromise = null;
+function loadTurnstile() {
+  if (window.turnstile) return Promise.resolve(window.turnstile);
+  if (!turnstileScriptPromise) {
+    turnstileScriptPromise = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+      s.async = true;
+      s.onload = () => resolve(window.turnstile);
+      s.onerror = () => { turnstileScriptPromise = null; reject(new Error("Captcha failed to load")); };
+      document.head.appendChild(s);
+    });
+  }
+  return turnstileScriptPromise;
+}
+
+async function mountTurnstile(container) {
+  window.__jobSimCaptchaToken = "";
+  const cfg = await getCaptchaConfig();
+  if (!cfg.required || !cfg.siteKey || !container) return false;
+  const ts = await loadTurnstile();
+  ts.render(container, {
+    sitekey: cfg.siteKey,
+    callback: (token) => { window.__jobSimCaptchaToken = token; },
+    "expired-callback": () => { window.__jobSimCaptchaToken = ""; },
+    "error-callback": () => { window.__jobSimCaptchaToken = ""; }
+  });
+  return true;
+}
+
+async function promptCaptchaModal() {
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.style.cssText = "position:fixed;inset:0;background:rgba(2,42,58,0.45);z-index:100;display:flex;align-items:center;justify-content:center;padding:16px;";
+    overlay.innerHTML = `
+      <div class="card" style="max-width:420px;width:100%;">
+        <h3 class="section-title" style="margin-top:0;">Quick check</h3>
+        <p class="section-desc">Confirm you're human to start AI practice.</p>
+        <div id="jsCaptchaBox" style="margin:8px 0 12px;min-height:65px;"></div>
+        <p id="jsCaptchaErr" role="alert" style="color:var(--crimson);min-height:1.2em;margin:0 0 10px;"></p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <button type="button" class="btn-primary" id="jsCaptchaSubmit">Continue</button>
+          <button type="button" class="btn-ghost" id="jsCaptchaCancel">Cancel</button>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+    const err = overlay.querySelector("#jsCaptchaErr");
+    const finish = (ok) => { overlay.remove(); resolve(ok); };
+    overlay.querySelector("#jsCaptchaCancel").onclick = () => finish(false);
+    overlay.querySelector("#jsCaptchaSubmit").onclick = () => {
+      if (!window.__jobSimCaptchaToken) { err.textContent = "Please complete the check first."; return; }
+      finish(true);
+    };
+    mountTurnstile(overlay.querySelector("#jsCaptchaBox")).catch((ex) => {
+      err.textContent = (ex && ex.message) || "Captcha failed to load.";
+    });
+  });
+}
+
 async function jobSimFetch(path, options = {}) {
   const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
   const token = getJobSimToken();
   if (token) headers["X-Job-Sim-Token"] = token;
+  if (window.__jobSimCaptchaToken) headers["X-Job-Sim-Captcha-Token"] = window.__jobSimCaptchaToken;
   const res = await fetch(jobSimApiBase() + path, Object.assign({}, options, { headers, credentials: "omit" }));
   const text = await res.text();
   let data = {};
   try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { detail: text }; }
   if (!res.ok) {
-    const detail = data.detail;
-    let msg = "Request failed (" + res.status + ")";
-    if (typeof detail === "string") msg = detail;
-    else if (detail && detail.reason) msg = String(detail.reason);
-    else if (Array.isArray(detail)) msg = detail.map(d => d.msg || JSON.stringify(d)).join(" ");
-    const err = new Error(msg);
+    const err = new Error(detailMessage(data, "Request failed (" + res.status + ")"));
     err.status = res.status;
     err.data = data;
+    err.code = detailCode(data);
     throw err;
   }
   return data;
 }
 
-async function callGeminiJSON(systemInstruction, userPrompt) {
+async function callTypedLLM(path, body) {
   const delays = [800, 1600];
   for (let attempt = 0; attempt <= delays.length; attempt++) {
     try {
-      const data = await jobSimFetch("/job-sim/llm/complete", {
+      const data = await jobSimFetch(path, {
         method: "POST",
-        body: JSON.stringify({
-          system_instruction: systemInstruction,
-          user_prompt: userPrompt
-        })
+        body: JSON.stringify(body || {})
       });
       if (data && data.result) return deepCleanObject(data.result);
       return null;
     } catch (e) {
       if (e && e.status === 401) {
-        renderEmailGate("Please register with your email to continue.");
+        try { localStorage.removeItem(JOB_SIM_GATE_KEY); } catch (err) {}
+        renderEmailGate(e.code === "TOKEN_EXPIRED" || e.code === "TOKEN_SUPERSEDED"
+          ? e.message || "Please confirm your email again to continue."
+          : "Please register with your email to continue.");
+        return null;
+      }
+      if (e && e.status === 403 && e.code === "REVOKED") {
+        renderEmailGate("Please contact support to continue.");
+        return null;
+      }
+      if (e && e.status === 428 && e.code === "OTP_REQUIRED") {
+        const ok = await promptOtpModal();
+        if (!ok) return null;
+        attempt -= 1;
+        continue;
+      }
+      if (e && e.status === 428 && e.code === "CAPTCHA_REQUIRED") {
+        const ok = await promptCaptchaModal();
+        if (!ok) return null;
+        attempt -= 1;
+        continue;
+      }
+      if (e && e.status === 429 && e.code === "QUOTA_EXCEEDED") {
+        const resetAt = e.data && e.data.detail && e.data.detail.reset_at;
+        showQuotaBanner(resetAt);
+        return null;
+      }
+      if (e && e.status === 410) {
         return null;
       }
       if (attempt === delays.length) return null;
@@ -147,10 +346,18 @@ function renderEmailGate(errorMsg) {
         <input id="jsGateSub" type="checkbox" style="margin-top:4px;">
         <span>Send me tips and updates about HeeRise Academy (optional).</span>
       </label>
-      <p id="jsGateError" role="alert" style="color:var(--crimson); min-height:1.2em; margin:0 0 12px;">${errorMsg ? cleanText(errorMsg) : ""}</p>
+      <div id="jsGateCaptcha" style="margin-bottom:12px;"></div>
+      <p id="jsGateError" role="alert" style="color:var(--crimson); min-height:1.2em; margin:0 0 12px;">${errorMsg ? htmlText(errorMsg) : ""}</p>
       <button type="submit" class="btn-primary" id="jsGateSubmit" style="width:100%;">Continue to Career Simulation</button>
     </form>
   `;
+  let captchaShown = false;
+  mountTurnstile(document.getElementById("jsGateCaptcha"))
+    .then((shown) => { captchaShown = shown; })
+    .catch(() => {
+      const ge = document.getElementById("jsGateError");
+      if (ge) ge.textContent = "Captcha failed to load. Please refresh the page.";
+    });
   document.getElementById("jobSimGateForm").onsubmit = async (e) => {
     e.preventDefault();
     const full_name = document.getElementById("jsGateName").value.trim();
@@ -164,16 +371,38 @@ function renderEmailGate(errorMsg) {
       err.textContent = "Name, email, and terms agreement are required.";
       return;
     }
+    if (captchaShown && !window.__jobSimCaptchaToken) {
+      err.textContent = "Please complete the captcha check.";
+      return;
+    }
     btn.disabled = true;
     btn.textContent = "Continuing...";
     try {
+      const payload = { full_name, email, terms_accepted: true, subscribed };
+      if (window.__jobSimCaptchaToken) payload.captcha_token = window.__jobSimCaptchaToken;
       const data = await jobSimFetch("/job-sim/register", {
         method: "POST",
-        body: JSON.stringify({ full_name, email, terms_accepted: true, subscribed })
+        body: JSON.stringify(payload)
       });
+      window.__jobSimCaptchaToken = "";
+      if (data.otp_pending) {
+        try { localStorage.removeItem(JOB_SIM_GATE_KEY); } catch (e2) {}
+        const verified = await promptOtpModal({ email: data.email || email, full_name, subscribed });
+        if (!verified) {
+          btn.disabled = false;
+          btn.textContent = "Continue to Career Simulation";
+          return;
+        }
+        goHome();
+        return;
+      }
       setJobSimToken(data.gate_token, data.full_name || full_name);
       goHome();
     } catch (ex) {
+      if (captchaShown && window.turnstile) {
+        window.__jobSimCaptchaToken = "";
+        window.turnstile.reset("#jsGateCaptcha");
+      }
       err.textContent = (ex && ex.message) || "Registration failed. Please try again.";
       btn.disabled = false;
       btn.textContent = "Continue to Career Simulation";
@@ -1515,8 +1744,8 @@ function renderLoader(title, subtitle) {
   app.innerHTML = `
     <div class="card loader-wrap">
       <div class="spinner"></div>
-      <h3 class="section-title" style="margin-bottom:4px;">${cleanText(title)}</h3>
-      <p class="section-desc" style="margin:0;">${cleanText(subtitle)}</p>
+      <h3 class="section-title" style="margin-bottom:4px;">${htmlText(title)}</h3>
+      <p class="section-desc" style="margin:0;">${htmlText(subtitle)}</p>
     </div>
   `;
 }
@@ -1525,48 +1754,11 @@ function renderLoader(title, subtitle) {
    HELPER: GENERATE 3 EXTRA PROJECTS (1 EASY, 1 MEDIUM, 1 HARD)
    ============================================================================ */
 async function generateThreeMoreProjectsForRole(roleTitle, orgType, responsibilities, existingProjects, batchIndex) {
-  const existingTitles = existingProjects.map(p => p.title).join(", ");
-  const sys = `You are an expert workplace simulation designer. Generate exactly 3 new realistic workplace projects for a "${roleTitle}" (${orgType || "Corporate"}).
-Crucial Requirements:
-- Project 1 MUST have "difficulty": "Easy"
-- Project 2 MUST have "difficulty": "Medium"
-- Project 3 MUST have "difficulty": "Hard"
-- Do NOT repeat these existing projects: ${existingTitles}
-- Do NOT use em dashes anywhere.
-- In "simulationSetup.openingLine", the stakeholder must ask ONLY ONE focused question at the end.
-
-Return ONLY valid JSON with this schema:
-{
-  "projects": [
-    {
-      "id": "gen-1",
-      "difficulty": "Easy",
-      "title": "Short Project Title",
-      "shortDesc": "1-2 sentence plain summary of the project.",
-      "tags": ["Competency Tag 1", "Competency Tag 2"],
-      "businessContext": "2 concise sentences on why the company needs this now with specific numbers.",
-      "objective": "1-2 sentences on what problem to solve.",
-      "yourRole": "Your specific responsibility in this scenario.",
-      "deliverables": "Key deliverables or decision required.",
-      "challenges": "Main stakeholder pushback or constraint.",
-      "skillsApplied": ["Skill 1", "Skill 2", "Skill 3"],
-      "rubric": [
-        "Observable behavior 1 (Clarifies underlying problem before proposing solutions)",
-        "Observable behavior 2 (Uses relevant data or evidence to support decisions)",
-        "Observable behavior 3 (Prioritizes initiatives based on impact, effort, and constraints)",
-        "Observable behavior 4 (Addresses stakeholder concerns and explains the rationale)"
-      ],
-      "simulationSetup": {
-        "stakeholderName": "Full Name",
-        "stakeholderRole": "Stakeholder Title",
-        "setScene": "2-3 sentences setting the immediate meeting context and numbers.",
-        "openingLine": "Natural 2-sentence opening from the stakeholder ending with ONE clear question."
-      }
-    }
-  ]
-}`;
-
-  const parsed = await callGeminiJSON(sys, `Role: ${roleTitle}\nResponsibilities: ${(responsibilities || []).join("; ")}\nBatch number: ${batchIndex + 1}`);
+  const parsed = await callTypedLLM("/job-sim/llm/projects-more", {
+    role_title: roleTitle,
+    responsibilities: responsibilities || [],
+    batch_index: batchIndex
+  });
   if (parsed && Array.isArray(parsed.projects) && parsed.projects.length === 3) {
     const diffs = ["Easy", "Medium", "Hard"];
     return parsed.projects.map((p, i) => ({
@@ -1753,42 +1945,7 @@ window.openPathAInput = function() {
 
     renderLoader("Analyzing job posting...", "Translating responsibilities into plain English and building 3 leveled project scenarios (Easy, Medium, Hard).");
 
-    const sys = `You are an expert career coach and simulation designer. Given a job description, translate what the role actually involves into 4 concise plain-English responsibilities, and generate 3 realistic workplace projects (1 Easy, 1 Medium, 1 Hard) with observable evaluation criteria.
-Never use em dashes. Ensure "simulationSetup.openingLine" ends with ONLY ONE clear question.
-Return ONLY valid JSON with this structure:
-{
-  "title": "Job Title",
-  "orgType": "Industry / Org Type",
-  "plainResponsibilities": ["4 concise plain-English responsibilities"],
-  "projects": [
-    {
-      "id": "p1",
-      "difficulty": "Easy",
-      "title": "Short Project Title",
-      "shortDesc": "1-2 sentence plain summary of the project.",
-      "tags": ["Competency Tag 1", "Competency Tag 2"],
-      "businessContext": "2 concise sentences on why the company needs this now.",
-      "objective": "1-2 sentences on what problem to solve.",
-      "yourRole": "Your specific responsibility in this scenario.",
-      "deliverables": "Key deliverables or decision required.",
-      "challenges": "Main stakeholder pushback or constraint.",
-      "skillsApplied": ["Skill 1", "Skill 2", "Skill 3"],
-      "rubric": [
-        "Observable behavior 1 (Clarifies underlying problem before proposing solutions)",
-        "Observable behavior 2 (Uses relevant data or evidence to support decisions)",
-        "Observable behavior 3 (Prioritizes initiatives based on impact, effort, and constraints)",
-        "Observable behavior 4 (Addresses stakeholder concerns and explains the rationale)"
-      ],
-      "simulationSetup": {
-        "stakeholderName": "Full Name",
-        "stakeholderRole": "Stakeholder Title",
-        "setScene": "2-3 sentences setting the immediate meeting context and numbers.",
-        "openingLine": "Natural opening line from stakeholder asking ONE single clear question."
-      }
-    }
-  ]
-}`;
-    const parsed = await callGeminiJSON(sys, val);
+    const parsed = await callTypedLLM("/job-sim/llm/parse-jd", { jd_text: val });
     if (parsed && parsed.projects && parsed.projects.length) {
       const diffs = ["Easy", "Medium", "Hard"];
       parsed.projects = parsed.projects.slice(0, 3).map((p, idx) => ({
@@ -1812,8 +1969,8 @@ window.renderPathAOverview = function() {
   app.innerHTML = `
     <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:14px;">
       <div>
-        <div class="eyebrow">Role Breakdown : ${cleanText(d.orgType || "Target Role")}</div>
-        <h1 class="hero-title" style="font-size:clamp(1.75rem, 3vw, 2.25rem); margin-bottom:0;">${cleanText(d.title)}</h1>
+        <div class="eyebrow">Role Breakdown : ${htmlText(d.orgType || "Target Role")}</div>
+        <h1 class="hero-title" style="font-size:clamp(1.75rem, 3vw, 2.25rem); margin-bottom:0;">${htmlText(d.title)}</h1>
       </div>
       <button type="button" class="btn-secondary btn-sm" onclick="openPathAInput()">Change Job Description</button>
     </div>
@@ -1828,7 +1985,7 @@ window.renderPathAOverview = function() {
         ${(d.plainResponsibilities || []).map(r => `
           <div class="resp-item">
             <span class="resp-marker" aria-hidden="true"></span>
-            <span>${cleanText(r)}</span>
+            <span>${htmlText(r)}</span>
           </div>
         `).join("")}
       </div>
@@ -1852,12 +2009,12 @@ window.renderPathAOverview = function() {
                 <span style="font-size:0.82rem; font-weight:700; color:var(--navy); text-transform:uppercase;">
                   Project ${idx + 1}
                 </span>
-                <span class="badge ${getDifficultyBadgeClass(p.difficulty)}">${cleanText(p.difficulty || "Easy")}</span>
+                <span class="badge ${getDifficultyBadgeClass(p.difficulty)}">${htmlText(p.difficulty || "Easy")}</span>
               </div>
-              <h3 class="section-title" style="font-size:1.2rem; margin-bottom:10px;">${cleanText(p.title)}</h3>
-              <p style="font-size:0.96rem; color:var(--ink-secondary); margin:0 0 18px;">${cleanText(p.shortDesc)}</p>
+              <h3 class="section-title" style="font-size:1.2rem; margin-bottom:10px;">${htmlText(p.title)}</h3>
+              <p style="font-size:0.96rem; color:var(--ink-secondary); margin:0 0 18px;">${htmlText(p.shortDesc)}</p>
               <div style="margin-bottom:20px;">
-                ${(p.tags || []).map(t => `<span class="tag">${cleanText(t)}</span>`).join("")}
+                ${(p.tags || []).map(t => `<span class="tag">${htmlText(t)}</span>`).join("")}
               </div>
             </div>
             <span class="btn-primary btn-sm" style="width:100%; display:inline-flex; align-items:center; justify-content:center;">Explore this project</span>
@@ -1968,8 +2125,8 @@ window.openPathBGrid = function() {
         <div class="interactive-card" role="button" tabindex="0" onclick="openCareerDetailB('${c.id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openCareerDetailB('${c.id}');}">
           <div>
             <span class="badge badge-outline-navy" style="margin-bottom:12px;">Career Path</span>
-            <h2 class="section-title" style="font-size:1.35rem; margin-bottom:8px;">${cleanText(c.title)}</h2>
-            <p style="color:var(--ink-secondary); font-size:1rem; margin:0 0 24px;">${cleanText(c.shortDesc)}</p>
+            <h2 class="section-title" style="font-size:1.35rem; margin-bottom:8px;">${htmlText(c.title)}</h2>
+            <p style="color:var(--ink-secondary); font-size:1rem; margin:0 0 24px;">${htmlText(c.shortDesc)}</p>
           </div>
           <span class="btn-primary btn-sm" style="width:fit-content; display:inline-flex; align-items:center;">Explore Role & Projects</span>
         </div>
@@ -2011,47 +2168,6 @@ window.handleCustomCareerSearch = async function() {
 
   renderLoader(`Building Career Guide for "${query}"...`, "Generating role overview, typical workday, skills, and 3 leveled real-world projects (Easy, Medium, Hard).");
 
-  const sys = `You are an expert career advisor and workplace simulation architect. Create a complete career exploration guide and 3 realistic workplace projects (1 Easy, 1 Medium, 1 Hard) for the career role: "${query}".
-Do NOT use em dashes anywhere. Ensure every "simulationSetup.openingLine" ends with ONLY ONE clear question.
-Return ONLY valid JSON matching this exact structure:
-{
-  "title": "Standardized Role Title",
-  "shortDesc": "1 sentence plain description of what this role does.",
-  "whatTheyDo": "2-3 sentences explaining what this professional actually does.",
-  "typicalWorkday": "2 sentences describing a typical workday.",
-  "typicalProjects": "1-2 sentences listing typical projects they work on.",
-  "skillsAndTools": ["Skill 1", "Skill 2", "Tool 1", "Tool 2", "Skill 3"],
-  "challenges": "1-2 sentences on key workplace challenges they face.",
-  "relatedCareers": ["Related Role 1", "Related Role 2", "Related Role 3"],
-  "projects": [
-    {
-      "id": "cust-1",
-      "difficulty": "Easy",
-      "title": "Project Title",
-      "shortDesc": "1-2 sentence summary of the workplace scenario.",
-      "tags": ["Skill Tag 1", "Skill Tag 2"],
-      "businessContext": "2 sentences explaining the business situation with concrete numbers.",
-      "objective": "1-2 sentences stating the goal of the meeting.",
-      "yourRole": "Your role in the conversation.",
-      "deliverables": "What decision or plan you need to deliver.",
-      "challenges": "Why the stakeholder is pushing back.",
-      "skillsApplied": ["Competency 1", "Competency 2", "Competency 3"],
-      "rubric": [
-        "Observable behavior 1 (Clarifies underlying problem before proposing solutions)",
-        "Observable behavior 2 (Uses relevant data or evidence to support decisions)",
-        "Observable behavior 3 (Prioritizes initiatives based on impact, effort, and constraints)",
-        "Observable behavior 4 (Addresses stakeholder concerns and explains the rationale)"
-      ],
-      "simulationSetup": {
-        "stakeholderName": "Full Name",
-        "stakeholderRole": "Stakeholder Title",
-        "setScene": "2-3 sentences setting the scene and metrics.",
-        "openingLine": "Realistic opening statement ending with ONE clear question."
-      }
-    }
-  ]
-}`;
-
   let parsed = null;
   try {
     const cg = await jobSimFetch("/job-sim/llm/career-guide", {
@@ -2060,7 +2176,7 @@ Return ONLY valid JSON matching this exact structure:
     });
     if (cg && cg.result) parsed = deepCleanObject(cg.result);
   } catch (e) {
-    parsed = await callGeminiJSON(sys, `Generate career exploration guide and 3 leveled projects (Easy, Medium, Hard) for: ${query}`);
+    parsed = null;
   }
   const diffs = ["Easy", "Medium", "Hard"];
 
@@ -2128,7 +2244,7 @@ window.renderCareerDetailViewB = function() {
     <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:14px;">
       <div>
         <div class="eyebrow">Career Exploration Guide</div>
-        <h1 class="hero-title" style="font-size:clamp(1.75rem, 3vw, 2.25rem); margin-bottom:0;">${cleanText(c.title)}</h1>
+        <h1 class="hero-title" style="font-size:clamp(1.75rem, 3vw, 2.25rem); margin-bottom:0;">${htmlText(c.title)}</h1>
       </div>
       <button type="button" class="btn-secondary btn-sm" onclick="openPathBGrid()">Back to All Careers</button>
     </div>
@@ -2137,25 +2253,25 @@ window.renderCareerDetailViewB = function() {
     <div class="grid-2" style="margin-bottom:20px;">
       <div class="card-compact" style="margin:0;">
         <h2 class="section-title" style="font-size:1.05rem; margin-bottom:6px;">1. What does this professional actually do?</h2>
-        <p style="font-size:0.98rem; color:var(--ink-secondary); margin:0;">${cleanText(c.whatTheyDo)}</p>
+        <p style="font-size:0.98rem; color:var(--ink-secondary); margin:0;">${htmlText(c.whatTheyDo)}</p>
       </div>
       <div class="card-compact" style="margin:0;">
         <h2 class="section-title" style="font-size:1.05rem; margin-bottom:6px;">2. What does a typical workday look like?</h2>
-        <p style="font-size:0.98rem; color:var(--ink-secondary); margin:0;">${cleanText(c.typicalWorkday)}</p>
+        <p style="font-size:0.98rem; color:var(--ink-secondary); margin:0;">${htmlText(c.typicalWorkday)}</p>
       </div>
       <div class="card-compact" style="margin:0;">
         <h2 class="section-title" style="font-size:1.05rem; margin-bottom:6px;">3. What projects might they work on?</h2>
-        <p style="font-size:0.98rem; color:var(--ink-secondary); margin:0;">${cleanText(c.typicalProjects)}</p>
+        <p style="font-size:0.98rem; color:var(--ink-secondary); margin:0;">${htmlText(c.typicalProjects)}</p>
       </div>
       <div class="card-compact" style="margin:0;">
         <h2 class="section-title" style="font-size:1.05rem; margin-bottom:8px;">4. What skills and tools do they use?</h2>
-        <div>${(c.skillsAndTools || []).map(s => `<span class="tag">${cleanText(s)}</span>`).join("")}</div>
+        <div>${(c.skillsAndTools || []).map(s => `<span class="tag">${htmlText(s)}</span>`).join("")}</div>
       </div>
     </div>
 
     <div class="card-compact" style="margin-bottom:32px;">
       <h2 class="section-title" style="font-size:1.05rem; margin-bottom:6px;">5. What challenges do they face?</h2>
-      <p style="font-size:0.98rem; color:var(--ink-secondary); margin:0;">${cleanText(c.challenges)}</p>
+      <p style="font-size:0.98rem; color:var(--ink-secondary); margin:0;">${htmlText(c.challenges)}</p>
     </div>
 
     <!-- Try a Real-World Project Section (3 Initial Projects: Easy, Medium, Hard + Generate More) -->
@@ -2163,7 +2279,7 @@ window.renderCareerDetailViewB = function() {
       <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:12px; margin-bottom:8px;">
         <div>
           <span class="badge badge-blue" style="margin-bottom:8px;">Try a real-world project</span>
-          <h2 id="career-projects-heading" class="section-title" style="font-size:1.4rem;">Experience a Realistic ${cleanText(c.title)} Project</h2>
+          <h2 id="career-projects-heading" class="section-title" style="font-size:1.4rem;">Experience a Realistic ${htmlText(c.title)} Project</h2>
           <p class="section-desc">Choose an Easy, Medium, or Hard project below to step into the role.</p>
         </div>
         <span class="badge badge-outline-navy">${(c.projects || []).length} Projects Available</span>
@@ -2177,12 +2293,12 @@ window.renderCareerDetailViewB = function() {
                 <span style="font-size:0.82rem; font-weight:700; color:var(--navy); text-transform:uppercase;">
                   Project ${idx + 1}
                 </span>
-                <span class="badge ${getDifficultyBadgeClass(p.difficulty)}">${cleanText(p.difficulty || "Easy")}</span>
+                <span class="badge ${getDifficultyBadgeClass(p.difficulty)}">${htmlText(p.difficulty || "Easy")}</span>
               </div>
-              <h3 class="section-title" style="font-size:1.2rem; margin-bottom:10px;">${cleanText(p.title)}</h3>
-              <p style="font-size:0.96rem; color:var(--ink-secondary); margin:0 0 18px;">${cleanText(p.shortDesc)}</p>
+              <h3 class="section-title" style="font-size:1.2rem; margin-bottom:10px;">${htmlText(p.title)}</h3>
+              <p style="font-size:0.96rem; color:var(--ink-secondary); margin:0 0 18px;">${htmlText(p.shortDesc)}</p>
               <div style="margin-bottom:20px;">
-                ${(p.tags || []).map(t => `<span class="tag">${cleanText(t)}</span>`).join("")}
+                ${(p.tags || []).map(t => `<span class="tag">${htmlText(t)}</span>`).join("")}
               </div>
             </div>
             <span class="btn-primary btn-sm" style="width:100%; display:inline-flex; align-items:center; justify-content:center;">Explore this project</span>
@@ -2251,18 +2367,18 @@ window.renderProjectBrief = function() {
   app.innerHTML = `
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; flex-wrap:wrap; gap:12px;">
       <button type="button" class="btn-secondary btn-sm" onclick="${state.path === 'A' ? 'renderPathAOverview()' : 'renderCareerDetailViewB()'}">
-        Back to ${state.path === 'A' ? 'Projects' : cleanText(roleName)}
+        Back to ${state.path === 'A' ? 'Projects' : htmlText(roleName)}
       </button>
       <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-        <span class="badge ${getDifficultyBadgeClass(p.difficulty)}">Difficulty: ${cleanText(p.difficulty || "Easy")}</span>
+        <span class="badge ${getDifficultyBadgeClass(p.difficulty)}">Difficulty: ${htmlText(p.difficulty || "Easy")}</span>
         <span class="badge badge-outline-navy">Estimated Time: 10 to 15 mins</span>
-        <span class="badge badge-blue">Role: ${cleanText(roleName)}</span>
+        <span class="badge badge-blue">Role: ${htmlText(roleName)}</span>
       </div>
     </div>
 
     <div class="card">
       <div class="eyebrow">Role & Project Context</div>
-      <h1 class="hero-title" style="font-size:clamp(1.6rem, 3vw, 2.15rem); margin-bottom:20px;">${cleanText(p.title)}</h1>
+      <h1 class="hero-title" style="font-size:clamp(1.6rem, 3vw, 2.15rem); margin-bottom:20px;">${htmlText(p.title)}</h1>
 
       <!-- Business Context & Project Objective Highlight Box -->
       <div class="card-subtle" style="margin-bottom:24px; border-left:4px solid var(--navy);">
@@ -2270,10 +2386,10 @@ window.renderProjectBrief = function() {
           Business Context & Project Objective
         </div>
         <p style="font-size:1rem; color:var(--ink); margin:0 0 12px;">
-          <strong>Business context:</strong> ${cleanText(p.businessContext)}
+          <strong>Business context:</strong> ${htmlText(p.businessContext)}
         </p>
         <p style="font-size:1rem; color:var(--ink); margin:0;">
-          <strong>Project objective:</strong> ${cleanText(p.objective)}
+          <strong>Project objective:</strong> ${htmlText(p.objective)}
         </p>
       </div>
 
@@ -2281,19 +2397,19 @@ window.renderProjectBrief = function() {
       <div class="grid-2" style="margin-bottom:24px;">
         <div class="card-compact" style="margin:0;">
           <h2 class="section-title" style="font-size:1rem; margin-bottom:6px;">Your role</h2>
-          <p style="font-size:1rem; color:var(--ink-secondary); margin:0;">${cleanText(p.yourRole)}</p>
+          <p style="font-size:1rem; color:var(--ink-secondary); margin:0;">${htmlText(p.yourRole)}</p>
         </div>
         <div class="card-compact" style="margin:0;">
           <h2 class="section-title" style="font-size:1rem; margin-bottom:6px;">Deliverables</h2>
-          <p style="font-size:1rem; color:var(--ink-secondary); margin:0;">${cleanText(p.deliverables)}</p>
+          <p style="font-size:1rem; color:var(--ink-secondary); margin:0;">${htmlText(p.deliverables)}</p>
         </div>
         <div class="card-compact" style="margin:0;">
           <h2 class="section-title" style="font-size:1rem; margin-bottom:6px;">Challenges</h2>
-          <p style="font-size:1rem; color:var(--ink-secondary); margin:0;">${cleanText(p.challenges)}</p>
+          <p style="font-size:1rem; color:var(--ink-secondary); margin:0;">${htmlText(p.challenges)}</p>
         </div>
         <div class="card-compact" style="margin:0;">
           <h2 class="section-title" style="font-size:1rem; margin-bottom:8px;">Skills applied</h2>
-          <div>${(p.skillsApplied || p.tags || []).map(s => `<span class="tag">${cleanText(s)}</span>`).join("")}</div>
+          <div>${(p.skillsApplied || p.tags || []).map(s => `<span class="tag">${htmlText(s)}</span>`).join("")}</div>
         </div>
       </div>
 
@@ -2308,7 +2424,7 @@ window.renderProjectBrief = function() {
             During this 10 to 15 minute simulation, your conversation will be evaluated against these <strong>${p.rubric.length} observable behaviors</strong>, tracking whether you demonstrate them independently or with progressive coaching support:
           </p>
           <ul style="margin:0; padding-left:22px; font-size:1rem; color:var(--ink);">
-            ${p.rubric.map(r => `<li style="margin-bottom:8px;">${cleanText(r)}</li>`).join("")}
+            ${p.rubric.map(r => `<li style="margin-bottom:8px;">${htmlText(r)}</li>`).join("")}
           </ul>
         </div>
       </details>
@@ -2355,16 +2471,15 @@ window.startSimulation = async function(withRetryTwist = false) {
     state.attemptNum += 1;
     renderLoader("Creating a fresh scenario twist...", "Keeping the same core competencies while introducing a new constraint so you can apply your feedback.");
 
-    const twistSys = `You are designing a "Retry with New Twist" simulation opening for a ${roleName} working on "${p.title}".
-Keep the same stakeholder (${activeSetup.stakeholderName}, ${activeSetup.stakeholderRole}) and same evaluation rubric, but introduce a realistic modified constraint (e.g., tighter timeline, new executive requirement, or fresh data point) so the user can practice transferring their improvements.
-Never use em dashes. Ask ONLY ONE clear question at the end of "openingLine".
-Return ONLY valid JSON:
-{
-  "twistBanner": "1 concise sentence describing what changed in this new scenario twist",
-  "setScene": "2-3 concise sentences setting the updated scene",
-  "openingLine": "The stakeholder's opening dialogue presenting the modified situation and asking ONE question"
-}`;
-    const twistRes = await callGeminiJSON(twistSys, `Original context: ${p.businessContext}\nPrevious feedback to apply: ${(state.lastDebrief.recommendations || []).join("; ")}`);
+    const twistRes = await callTypedLLM("/job-sim/llm/retry-twist", {
+      role_title: roleName,
+      project: {
+        title: p.title,
+        businessContext: p.businessContext,
+        simulationSetup: activeSetup
+      },
+      recommendations: state.lastDebrief.recommendations || []
+    });
     if (twistRes && twistRes.openingLine) {
       state.retryTwist = cleanText(twistRes.twistBanner);
       activeSetup.setScene = cleanText(twistRes.setScene);
@@ -2403,8 +2518,8 @@ function renderSimWorkspace() {
       <div class="sim-pinned-top">
         <div class="sim-top-row">
           <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-            <span class="badge ${getDifficultyBadgeClass(p.difficulty)}">${cleanText(p.difficulty || "Easy")}</span>
-            <strong style="font-family:var(--font-heading); font-size:1.05rem; color:var(--navy);">${cleanText(p.title)}</strong>
+            <span class="badge ${getDifficultyBadgeClass(p.difficulty)}">${htmlText(p.difficulty || "Easy")}</span>
+            <strong style="font-family:var(--font-heading); font-size:1.05rem; color:var(--navy);">${htmlText(p.title)}</strong>
           </div>
 
           <div style="display:flex; align-items:center; gap:14px; flex-wrap:wrap;">
@@ -2426,29 +2541,29 @@ function renderSimWorkspace() {
         <div class="pinned-brief-grid">
           <div class="pinned-brief-item">
             <strong>Business Context</strong>
-            <span>${cleanText(p.businessContext)}</span>
+            <span>${htmlText(p.businessContext)}</span>
           </div>
           <div class="pinned-brief-item">
             <strong>Project Objective</strong>
-            <span>${cleanText(p.objective)}</span>
+            <span>${htmlText(p.objective)}</span>
           </div>
           <div class="pinned-brief-item">
             <strong>Your Role & Deliverable</strong>
-            <span>${cleanText(p.yourRole)} (${cleanText(p.deliverables)})</span>
+            <span>${htmlText(p.yourRole)} (${htmlText(p.deliverables)})</span>
           </div>
         </div>
       </div>
 
       ${state.retryTwist ? `
         <div style="background:var(--emerald-soft); border-bottom:1.5px solid var(--emerald-border); padding:8px 20px; font-size:0.88rem; color:var(--emerald); flex-shrink:0;">
-          <strong>Transfer Practice (Attempt #${state.attemptNum}):</strong> ${cleanText(state.retryTwist)}
+          <strong>Transfer Practice (Attempt #${state.attemptNum}):</strong> ${htmlText(state.retryTwist)}
         </div>
       ` : ""}
 
       <!-- Independently Scrollable Message Stream -->
       <div class="chat-stream" id="chatStream">
         <div class="scene-context-box">
-          <strong>Scene Context:</strong> ${cleanText(setup.setScene)}
+          <strong>Scene Context:</strong> ${htmlText(setup.setScene)}
         </div>
         <div id="messageList" style="display:flex; flex-direction:column; gap:14px;"></div>
       </div>
@@ -2467,7 +2582,7 @@ function renderSimWorkspace() {
 
       <!-- Pinned Bottom Composer Bar -->
       <div class="composer-bar">
-        <textarea id="simInput" rows="2" placeholder="Type your response to ${cleanText(setup.stakeholderName)}..."></textarea>
+        <textarea id="simInput" rows="2" placeholder="Type your response to ${htmlText(setup.stakeholderName)}..."></textarea>
         <div class="composer-actions">
           <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
             <button type="button" class="btn-amber btn-sm" id="hintTriggerBtn" onclick="openOrAdvanceHint()">
@@ -2518,10 +2633,10 @@ function renderMessagesList() {
           <div class="avatar stakeholder">${initials}</div>
           <div>
             <div class="msg-meta">
-              <span>${cleanText(setup.stakeholderName)}</span>
-              <span class="badge badge-neutral" style="font-size:0.75rem; padding:2px 8px;">${cleanText(setup.stakeholderRole)}</span>
+              <span>${htmlText(setup.stakeholderName)}</span>
+              <span class="badge badge-neutral" style="font-size:0.75rem; padding:2px 8px;">${htmlText(setup.stakeholderRole)}</span>
             </div>
-            <div class="msg-bubble">${cleanText(m.content)}</div>
+            <div class="msg-bubble">${htmlText(m.content)}</div>
           </div>
         </div>
       `;
@@ -2531,7 +2646,7 @@ function renderMessagesList() {
           <div class="avatar user">You</div>
           <div>
             <div class="msg-meta" style="justify-content:flex-end;">You</div>
-            <div class="msg-bubble">${cleanText(m.content).replace(/\n/g, "<br>")}</div>
+            <div class="msg-bubble">${htmlText(m.content).replace(/\n/g, "<br>")}</div>
           </div>
         </div>
       `;
@@ -2597,39 +2712,28 @@ async function fetchHintForLevel(level, isAutoNudge = false) {
 
   const p = state.project;
   const setup = state.activeSetup;
-  const transcript = state.messages.map(m => `${m.role === "user" ? "USER" : setup.stakeholderName}: ${m.content}`).join("\n");
 
-  const levelPrompts = {
-    1: "LEVEL 1 (Open-ended prompt): Ask 1 concise, open-ended question that helps the user think about what data or problem root-cause they should clarify right now. Do NOT give away the answer.",
-    2: "LEVEL 2 (Directional hint): Offer 1-2 specific considerations (e.g., customer impact, business metric, engineering/time constraint) without revealing the full answer.",
-    3: "LEVEL 3 (Structured options): Present 2-3 clear strategic options with a 1-line trade-off for each, and ask the user to pick one and explain why.",
-    4: "LEVEL 4 (Example response): Provide a short, adaptable 2-sentence professional response template with [brackets] where the user can fill in their own reasoning.",
-    5: "LEVEL 5 (Model answer): Provide a complete, strong model answer the user can adapt or insert, plus 1 sentence explaining why it works."
-  };
-
-  const sys = `You are an encouraging workplace coach inside a career simulation.
-Project: ${p.title}
-Context: ${p.businessContext}
-Goal: ${p.objective}
-Instruction: ${levelPrompts[level]}
-Never use em dashes.
-Return ONLY valid JSON:
-{
-  "hint": "Concise coaching text matching the requested level",
-  "sampleReply": "Only if Level 5, the plain model reply text that can be inserted into the input box; otherwise empty string"
-}`;
-
-  const res = await callGeminiJSON(sys, `Conversation so far:\n${transcript}`);
+  const res = await callTypedLLM("/job-sim/llm/hint", {
+    role_title: state.path === "A" ? state.jdData.title : state.careerB.title,
+    project: {
+      title: p.title,
+      businessContext: p.businessContext,
+      objective: p.objective,
+      simulationSetup: setup
+    },
+    messages: state.messages.map(m => ({ role: m.role, content: m.content })),
+    level
+  });
 
   const fallbacks = {
-    1: `What underlying assumption is ${setup.stakeholderName} making right now, and what metric from the project brief would help you test whether their request solves the real problem?`,
-    2: `Consider two angles in your reply: (1) Validate ${setup.stakeholderName}'s urgency around targets, and (2) Reference the key data bottleneck from the brief (${cleanText(p.businessContext.split(".")[0])}).`,
+    1: `What underlying assumption is ${htmlText(setup.stakeholderName)} making right now, and what metric from the project brief would help you test whether their request solves the real problem?`,
+    2: `Consider two angles in your reply: (1) Validate ${htmlText(setup.stakeholderName)}'s urgency around targets, and (2) Reference the key data bottleneck from the brief (${htmlText(p.businessContext.split(".")[0])}).`,
     3: `Choose one of these 3 approaches and explain why:<br>1. <strong>Diagnose First:</strong> Propose a quick root-cause check on the bottleneck data before committing full resources.<br>2. <strong>Targeted Pilot:</strong> Propose a lightweight 2-week pilot on the highest-impact segment.<br>3. <strong>Phased Trade-off:</strong> Address the immediate bottleneck now and schedule their broader request for Phase 2.`,
     4: `<strong>Adaptable Template:</strong> <em>"I agree that hitting our goal is urgent. Looking at the data, [cite key bottleneck from brief]. What if we start with [focused intervention] so we get measurable results without [stakeholder's constraint]?"</em>`,
-    5: `<strong>Model Response:</strong> <em>"I share your urgency on improving our numbers quickly. Looking at the data, however, our biggest bottleneck is ${cleanText(p.objective.toLowerCase())}. Rather than committing full resources upfront to an unvalidated rollout, let's run a focused 2-week intervention targeting that bottleneck first and track our primary KPI."</em><br><span style="font-size:0.85rem;"><strong>Why this works:</strong> It aligns with ${setup.stakeholderName}'s goal while anchoring the decision on concrete evidence and risk reduction.</span>`
+    5: `<strong>Model Response:</strong> <em>"I share your urgency on improving our numbers quickly. Looking at the data, however, our biggest bottleneck is ${htmlText(p.objective.toLowerCase())}. Rather than committing full resources upfront to an unvalidated rollout, let's run a focused 2-week intervention targeting that bottleneck first and track our primary KPI."</em><br><span style="font-size:0.85rem;"><strong>Why this works:</strong> It aligns with ${htmlText(setup.stakeholderName)}'s goal while anchoring the decision on concrete evidence and risk reduction.</span>`
   };
 
-  const hintHtml = (res && res.hint) ? cleanText(res.hint) : fallbacks[level];
+  const hintHtml = (res && res.hint) ? htmlText(res.hint) : fallbacks[level];
   state.supportHistory.push({ turn: state.turnCount + 1, level, label: HINT_LEVEL_LABELS[level] });
 
   if (bodyEl) {
@@ -2695,29 +2799,20 @@ window.submitUserTurn = async function() {
   const p = state.project;
   const setup = state.activeSetup;
   const roleName = state.path === "A" ? state.jdData.title : state.careerB.title;
-  const transcript = state.messages.map(m => `${m.role === "user" ? "USER" : setup.stakeholderName}: ${m.content}`).join("\n");
 
-  const sys = `You are playing ${setup.stakeholderName} (${setup.stakeholderRole}) in a focused workplace simulation.
-The user is a ${roleName} working on "${p.title}".
-Business Context: ${p.businessContext}
-Objective: ${p.objective}
-Rubric criteria being assessed: ${p.rubric.join(" | ")}
-Current user turn: ${state.turnCount} of ${state.maxTurns}.
-
-CRITICAL PACING & CONVERSATION RULES:
-1. Stay in character as ${setup.stakeholderName}. Keep your response natural, concise, and realistic (2 to 3 sentences max).
-2. Ask ONLY ONE single question per turn. Never bundle multiple questions in the same reply.
-3. Never use em dashes.
-4. Guide the conversation step-by-step toward a clear decision or agreement.
-5. Only set "isComplete": true if state.turnCount >= 5 AND the user has addressed the core problem and proposed a concrete next step (or if state.turnCount >= ${state.maxTurns}).
-
-Return ONLY valid JSON:
-{
-  "reply": "Your in-character 2-3 sentence response ending with at most ONE question",
-  "isComplete": boolean
-}`;
-
-  const res = await callGeminiJSON(sys, `Conversation:\n${transcript}`);
+  const res = await callTypedLLM("/job-sim/llm/turn", {
+    role_title: roleName,
+    project: {
+      title: p.title,
+      businessContext: p.businessContext,
+      objective: p.objective,
+      rubric: p.rubric,
+      simulationSetup: setup
+    },
+    messages: state.messages.map(m => ({ role: m.role, content: m.content })),
+    turn_count: state.turnCount,
+    max_turns: state.maxTurns
+  });
   const fallbackReplies = [
     "That is a fair point about looking at the numbers first. Which specific metric from our brief gives you the most confidence that this is our primary bottleneck?",
     "I see how that impacts the timeline. How would you structure a lightweight two-week pilot so we don't disrupt our broader quarterly commitments?",
@@ -2764,59 +2859,48 @@ window.finishAndDebrief = async function() {
   const p = state.project;
   const setup = state.activeSetup;
   const roleName = state.path === "A" ? state.jdData.title : state.careerB.title;
-  const transcript = state.messages.map((m, i) => `[Turn ${i + 1}] ${m.role === "user" ? "USER" : setup.stakeholderName}: ${m.content}`).join("\n");
-  const supportSummary = state.supportHistory.length === 0
-    ? "0 hints used (100% independent)."
-    : `Highest hint level used: Level ${state.maxHintLevelUsed} of 5 (${state.supportHistory.map(s => s.label).join(", ")}).`;
 
-  const sys = `You are an objective, encouraging workplace assessor generating a concise visual debrief.
-Evaluate the user's conversation against these exact predefined competencies:
-${p.rubric.map((r, i) => `${i + 1}. ${r}`).join("\n")}
+  const parsed = await callTypedLLM("/job-sim/llm/debrief", {
+    role_title: roleName,
+    project: {
+      title: p.title,
+      rubric: p.rubric,
+      simulationSetup: setup
+    },
+    messages: state.messages.map(m => ({ role: m.role, content: m.content })),
+    max_hint_level_used: state.maxHintLevelUsed,
+    support_history: state.supportHistory
+  });
 
-Assign one of these 4 exact levels to each competency:
-- "Demonstrated Independently" (Shown clearly without hints/modeling)
-- "Demonstrated with Support" (Shown after Level 1-3 hints/options)
-- "Demonstrated after Modeling" (Adapted after Level 4-5 example/model answer)
-- "Not Yet Demonstrated" (Not observed in this session or insufficient evidence)
-
-Never use em dashes.
-Return ONLY valid JSON:
-{
-  "summary": "2-3 warm, specific sentences summarizing what the user did well and how independently they performed.",
-  "evaluations": [
-    {
-      "competency": "Exact rubric criterion string",
-      "level": "Demonstrated Independently" | "Demonstrated with Support" | "Demonstrated after Modeling" | "Not Yet Demonstrated",
-      "quote": "Short verbatim quote from USER in transcript, or 'Not yet observed in this session'",
-      "explanation": "1 concise sentence explaining how the user's action relates to the criterion."
-    }
-  ],
-  "recommendations": [
-    "1st concrete, actionable recommendation to try on the next attempt",
-    "2nd concrete, actionable recommendation to try on the next attempt"
-  ]
-}`;
-
-  const parsed = await callGeminiJSON(sys, `Role: ${roleName}\nProject: ${p.title}\nSupport Used: ${supportSummary}\nTranscript:\n${transcript}`);
-
-  const userMsgs = state.messages.filter(m => m.role === "user");
-  const fallbackQuote = userMsgs.length ? `"${userMsgs[0].content.slice(0, 95)}..."` : "Not yet observed in this session.";
-  const fallbackLevel = userMsgs.length === 0
+  // Client fallback: only learner-authored messages may appear as evidence quotes.
+  const learnerMsgs = state.messages.filter(m => m.role === "user" && String(m.content || "").trim().length >= 40);
+  const fallbackLevel = learnerMsgs.length === 0
     ? "Not Yet Demonstrated"
     : (state.maxHintLevelUsed === 0 ? "Demonstrated Independently" : (state.maxHintLevelUsed <= 3 ? "Demonstrated with Support" : "Demonstrated after Modeling"));
 
   const debrief = (parsed && parsed.evaluations && parsed.evaluations.length) ? parsed : {
-    summary: userMsgs.length > 0
+    summary: learnerMsgs.length > 0
       ? `You stepped into the ${roleName} role and addressed ${setup.stakeholderName}'s core pushback directly. ${state.maxHintLevelUsed === 0 ? "You navigated the scenario completely independently without using hints." : `You productively integrated Level ${state.maxHintLevelUsed} coaching support to structure your recommendation.`}`
       : `You explored the simulation room but ended the session early. Complete 5 to 6 exchanges with ${setup.stakeholderName} on your retry to unlock full behavioral evidence.`,
-    evaluations: p.rubric.map((crit, idx) => ({
-      competency: crit,
-      level: idx < userMsgs.length ? fallbackLevel : "Not Yet Demonstrated",
-      quote: idx < userMsgs.length ? fallbackQuote : "No direct conversational evidence recorded in this session.",
-      explanation: idx < userMsgs.length
-        ? `Demonstrated during your dialogue with ${setup.stakeholderName}${state.maxHintLevelUsed > 0 ? ` using Level ${state.maxHintLevelUsed} support` : " independently"}.`
-        : "Try explicitly addressing this behavior in your next practice run."
-    })),
+    evaluations: p.rubric.map((crit, idx) => {
+      const msg = learnerMsgs[idx];
+      if (!msg) {
+        return {
+          competency: crit,
+          level: "Not Yet Demonstrated",
+          quote: "No learner-authored evidence for this competency.",
+          explanation: "Try explicitly addressing this behavior in your next practice run.",
+          evidence_message_ids: []
+        };
+      }
+      return {
+        competency: crit,
+        level: fallbackLevel,
+        quote: String(msg.content).slice(0, 400),
+        explanation: `Demonstrated during your dialogue with ${setup.stakeholderName}${state.maxHintLevelUsed > 0 ? ` using Level ${state.maxHintLevelUsed} support` : " independently"}.`,
+        evidence_message_ids: []
+      };
+    }),
     recommendations: [
       `Anchor your opening response on a specific data point from the project brief before proposing a solution.`,
       `Frame your proposed solution as a low-risk pilot that directly addresses ${setup.stakeholderName}'s urgency.`
@@ -2877,7 +2961,7 @@ function renderDebriefScreen(d) {
     <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:12px;">
       <div>
         <div class="eyebrow">AI Debrief : Attempt #${state.attemptNum}</div>
-        <h1 class="hero-title" style="font-size:clamp(1.65rem, 3vw, 2.2rem); margin-bottom:0;">${cleanText(p.title)}</h1>
+        <h1 class="hero-title" style="font-size:clamp(1.65rem, 3vw, 2.2rem); margin-bottom:0;">${htmlText(p.title)}</h1>
       </div>
       <span class="badge ${state.maxHintLevelUsed === 0 ? 'badge-emerald' : 'badge-amber'}">
         ${state.maxHintLevelUsed === 0 ? "0 Hints Used : Independent Run" : `Coaching Support Used: Level ${state.maxHintLevelUsed} of 5`}
@@ -2889,7 +2973,7 @@ function renderDebriefScreen(d) {
       <div style="font-size:0.82rem; font-weight:700; text-transform:uppercase; color:var(--primary); margin-bottom:6px;">
         Performance Summary
       </div>
-      <p style="font-size:1rem; color:var(--ink); margin:0;">${cleanText(d.summary)}</p>
+      <p style="font-size:1rem; color:var(--ink); margin:0;">${htmlText(d.summary)}</p>
     </div>
 
     <!-- 2. Visual 4-Level Competency Rubric Cards -->
@@ -2903,12 +2987,12 @@ function renderDebriefScreen(d) {
         return `
           <div class="rubric-card">
             <div class="rubric-top">
-              <div style="font-weight:700; font-size:1rem; color:var(--ink); flex:1;">${cleanText(ev.competency)}</div>
+              <div style="font-weight:700; font-size:1rem; color:var(--ink); flex:1;">${htmlText(ev.competency)}</div>
               <span class="badge ${st.badge}">${st.label}</span>
             </div>
             <div class="segment-bar">${segs}</div>
-            <div class="quote-box">Evidence: ${cleanText(ev.quote)}</div>
-            <div style="font-size:0.95rem; color:var(--ink-secondary);">${cleanText(ev.explanation)}</div>
+            <div class="quote-box">Evidence: ${htmlText(ev.quote)}</div>
+            <div style="font-size:0.95rem; color:var(--ink-secondary);">${htmlText(ev.explanation)}</div>
           </div>
         `;
       }).join("")}
@@ -2920,13 +3004,13 @@ function renderDebriefScreen(d) {
         High-Priority Focus for Your Next Practice
       </div>
       <ul style="margin:0 0 20px; padding-left:20px; color:var(--ink); font-size:1rem;">
-        ${(d.recommendations || []).map(r => `<li style="margin-bottom:6px;"><strong>${cleanText(r)}</strong></li>`).join("")}
+        ${(d.recommendations || []).map(r => `<li style="margin-bottom:6px;"><strong>${htmlText(r)}</strong></li>`).join("")}
       </ul>
 
       ${state.path === "B" && state.careerB ? `
         <div style="padding-top:14px; border-top:1px solid var(--primary-border); margin-bottom:18px;">
           <span style="font-size:0.9rem; font-weight:700; color:var(--ink-secondary); margin-right:8px;">Related Careers to Explore:</span>
-          ${(state.careerB.relatedCareers || []).map(rc => `<span class="tag" style="background:#FFF;">${cleanText(rc)}</span>`).join("")}
+          ${(state.careerB.relatedCareers || []).map(rc => `<span class="tag" style="background:#FFF;">${htmlText(rc)}</span>`).join("")}
         </div>
       ` : ""}
 

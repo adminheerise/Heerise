@@ -459,7 +459,14 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 }
 
 /* Forms */
-textarea, input[type="text"] {
+textarea,
+input[type="text"],
+input[type="email"],
+input[type="password"],
+input[type="search"],
+input[type="tel"],
+input[type="url"],
+input[type="number"] {
   width: 100%;
   background: var(--surface);
   color: var(--ink);
@@ -469,10 +476,20 @@ textarea, input[type="text"] {
   font-family: var(--font-body);
   font-size: 1rem;
   line-height: 1.55;
-  resize: vertical;
+  box-sizing: border-box;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
-textarea:focus, input[type="text"]:focus {
+textarea {
+  resize: vertical;
+}
+textarea:focus,
+input[type="text"]:focus,
+input[type="email"]:focus,
+input[type="password"]:focus,
+input[type="search"]:focus,
+input[type="tel"]:focus,
+input[type="url"]:focus,
+input[type="number"]:focus {
   outline: none;
   border-color: var(--navy);
   box-shadow: 0 0 0 3px rgba(2, 42, 58, 0.2);

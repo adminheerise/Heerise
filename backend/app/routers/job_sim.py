@@ -20,6 +20,10 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from ..deps import db_sess
 from ..models import JobSimSession, JobSimUser
+from ..services.job_sim import captcha as captcha_svc
+from ..services.job_sim import disposable as disposable_svc
+from ..services.job_sim import otp as otp_svc
+from ..services.job_sim.access import enforce_user_access
 
 router = APIRouter(prefix="/job-sim", tags=["job-sim"])
 
@@ -35,6 +39,15 @@ class RegisterIn(BaseModel):
     email: EmailStr = Field(max_length=255)
     terms_accepted: bool
     subscribed: bool = False
+    captcha_token: Optional[str] = None
+
+
+class OtpVerifyIn(BaseModel):
+    code: str = Field(min_length=4, max_length=12)
+
+
+class OtpResendIn(BaseModel):
+    pass
 
 
 def _client_ip(request: Request) -> str:
@@ -68,24 +81,47 @@ def _gate_secret() -> str:
     )
 
 
-def make_gate_token(user_id: str) -> str:
-    sig = hmac.new(_gate_secret().encode("utf-8"), user_id.encode("utf-8"), hashlib.sha256).hexdigest()[
-        :32
-    ]
-    return f"{user_id}.{sig}"
+def _sign(payload: str) -> str:
+    return hmac.new(_gate_secret().encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def make_gate_token(user_id: str, version: int = 0) -> str:
+    # Version 0 keeps the legacy "<user_id>.<sig>" format so already-issued tokens stay valid.
+    if not version:
+        return f"{user_id}.{_sign(user_id)}"
+    return f"{user_id}.v{version}.{_sign(f'{user_id}:{version}')}"
+
+
+def parse_gate_token(token: str) -> Optional[tuple[str, int]]:
+    """Return (user_id, version) when the signature is valid."""
+    parts = (token or "").strip().split(".")
+    if len(parts) == 2:
+        user_id, version = parts[0], 0
+    elif len(parts) == 3 and parts[1].startswith("v") and parts[1][1:].isdigit():
+        user_id, version = parts[0], int(parts[1][1:])
+    else:
+        return None
+    if not user_id:
+        return None
+    expected = make_gate_token(user_id, version)
+    if not secrets.compare_digest((token or "").strip().encode("utf-8"), expected.encode("utf-8")):
+        return None
+    return user_id, version
 
 
 def verify_gate_token(token: str) -> Optional[str]:
-    raw = (token or "").strip()
-    if "." not in raw:
-        return None
-    user_id, _sig = raw.split(".", 1)
-    if not user_id:
-        return None
-    expected = make_gate_token(user_id)
-    if not secrets.compare_digest(raw.encode('utf-8'), expected.encode('utf-8')):
-        return None
-    return user_id
+    parsed = parse_gate_token(token)
+    return parsed[0] if parsed else None
+
+
+def _issue_gate_token(db: Session, user: JobSimUser, *, rotate: bool) -> str:
+    """rotate=True bumps token_version so every previously issued token stops working."""
+    if rotate:
+        user.token_version = int(user.token_version or 0) + 1
+        user.gate_issued_at = datetime.utcnow()
+        db.commit()
+        db.refresh(user)
+    return make_gate_token(user.id, int(user.token_version or 0))
 
 
 @router.post("/register")
@@ -101,32 +137,139 @@ def register(body: RegisterIn, request: Request, db: Session = Depends(db_sess))
         raise HTTPException(status_code=400, detail="Full name is required")
 
     email = str(body.email).strip().lower()
+    if disposable_svc.is_disposable_email(email):
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "DISPOSABLE_EMAIL", "message": "Please use a permanent email address."},
+        )
+
+    # A4-b: captcha at register when configured
+    if captcha_svc.captcha_configured():
+        ok, why = captcha_svc.verify_turnstile(body.captcha_token, _client_ip(request))
+        if not ok:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "CAPTCHA_FAILED", "reason": why, "message": "Captcha verification failed."},
+            )
+
     now = datetime.utcnow()
 
     row = db.query(JobSimUser).filter(JobSimUser.email == email).one_or_none()
+    if row and otp_svc.otp_enabled():
+        # Existing email: prove ownership before handing out a token; profile edits wait for verify.
+        enforce_user_access(db, row, check_lifetime=False)
+        ok, detail = otp_svc.issue_otp(db, row)
+        if not ok and detail != "resend_cooldown":
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "OTP_SEND_FAILED", "message": "Could not send verification email."},
+            )
+        out = {"ok": True, "otp_pending": True, "email": row.email}
+        if ok and _is_dev_code(detail):
+            out["dev_code"] = detail
+        return out
+
     if row:
+        enforce_user_access(db, row, check_lifetime=False)
         row.full_name = full_name
         row.subscribed = bool(body.subscribed)
         row.terms_accepted_at = now
         row.updated_at = now
+        db.commit()
+        token = _issue_gate_token(db, row, rotate=True)
     else:
         row = JobSimUser(
             full_name=full_name,
             email=email,
             subscribed=bool(body.subscribed),
             terms_accepted_at=now,
+            gate_issued_at=now,
         )
         db.add(row)
-
-    db.commit()
-    db.refresh(row)
+        db.commit()
+        db.refresh(row)
+        token = _issue_gate_token(db, row, rotate=False)
 
     return {
         "ok": True,
-        "gate_token": make_gate_token(row.id),
+        "gate_token": token,
         "full_name": row.full_name,
         "email": row.email,
+        "email_verified": bool(row.email_verified_at),
+        "browse_only": otp_svc.otp_required(row),
     }
+
+
+def _is_dev_code(detail: str) -> bool:
+    return len(detail or "") == 6 and detail.isdigit()
+
+
+class RegisterVerifyIn(BaseModel):
+    email: EmailStr = Field(max_length=255)
+    code: str = Field(min_length=4, max_length=12)
+    full_name: Optional[str] = Field(default=None, max_length=200)
+    subscribed: Optional[bool] = None
+
+
+class RegisterResendIn(BaseModel):
+    email: EmailStr = Field(max_length=255)
+
+
+@router.post("/register/verify")
+def register_verify(body: RegisterVerifyIn, request: Request, db: Session = Depends(db_sess)):
+    """Second step of re-register: OTP proves email ownership, then a fresh token is issued."""
+    _rate_limit_or_raise(_client_ip(request))
+    email = str(body.email).strip().lower()
+    row = db.query(JobSimUser).filter(JobSimUser.email == email).one_or_none()
+    if row is None:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "OTP_INVALID", "reason": "no_challenge", "message": "Invalid or expired code."},
+        )
+    enforce_user_access(db, row, check_lifetime=False)
+    ok, reason = otp_svc.verify_otp(db, row, body.code)
+    if not ok:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "OTP_INVALID", "reason": reason, "message": "Invalid or expired code."},
+        )
+    now = datetime.utcnow()
+    full_name = " ".join((body.full_name or "").split()).strip()
+    if full_name:
+        row.full_name = full_name
+    if body.subscribed is not None:
+        row.subscribed = bool(body.subscribed)
+    row.terms_accepted_at = now
+    row.updated_at = now
+    db.commit()
+    token = _issue_gate_token(db, row, rotate=True)
+    return {
+        "ok": True,
+        "gate_token": token,
+        "full_name": row.full_name,
+        "email": row.email,
+        "email_verified": True,
+        "browse_only": False,
+    }
+
+
+@router.post("/register/resend")
+def register_resend(body: RegisterResendIn, request: Request, db: Session = Depends(db_sess)):
+    _rate_limit_or_raise(_client_ip(request))
+    email = str(body.email).strip().lower()
+    row = db.query(JobSimUser).filter(JobSimUser.email == email).one_or_none()
+    if row is None or not otp_svc.otp_enabled():
+        return {"ok": True, "sent": True}
+    ok, detail = otp_svc.issue_otp(db, row)
+    if not ok and detail == "resend_cooldown":
+        raise HTTPException(
+            status_code=429,
+            detail={"code": "RESEND_COOLDOWN", "message": "Please wait before requesting another code."},
+        )
+    out = {"ok": True, "sent": True}
+    if ok and _is_dev_code(detail):
+        out["dev_code"] = detail
+    return out
 
 
 class SessionIn(BaseModel):
@@ -144,11 +287,55 @@ def get_job_sim_user(
     token: Optional[str] = Header(None, alias="X-Job-Sim-Token"),
     db: Session = Depends(db_sess),
 ) -> JobSimUser:
-    user_id = verify_gate_token(token) if token else None
-    user = db.get(JobSimUser, user_id) if user_id else None
+    parsed = parse_gate_token(token) if token else None
+    user = db.get(JobSimUser, parsed[0]) if parsed else None
     if user is None:
         raise HTTPException(status_code=401, detail="Invalid or missing Job Simulation token")
+    if parsed[1] != int(user.token_version or 0):
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "TOKEN_SUPERSEDED",
+                "message": "You signed in again elsewhere. Please confirm your email to continue here.",
+            },
+        )
+    enforce_user_access(db, user)
     return user
+
+
+@router.post("/otp/request")
+def otp_request(user: JobSimUser = Depends(get_job_sim_user), db: Session = Depends(db_sess)):
+    if user.email_verified_at is not None:
+        return {"ok": True, "already_verified": True}
+    ok, detail = otp_svc.issue_otp(db, user)
+    if not ok and detail == "resend_cooldown":
+        raise HTTPException(status_code=429, detail={"code": "RESEND_COOLDOWN", "message": "Please wait before requesting another code."})
+    if not ok:
+        raise HTTPException(status_code=503, detail={"code": "OTP_SEND_FAILED", "message": "Could not send verification email."})
+    out = {"ok": True, "sent": True}
+    if _is_dev_code(detail):
+        out["dev_code"] = detail
+    return out
+
+
+@router.post("/otp/verify")
+def otp_verify(
+    body: OtpVerifyIn,
+    user: JobSimUser = Depends(get_job_sim_user),
+    db: Session = Depends(db_sess),
+):
+    ok, reason = otp_svc.verify_otp(db, user, body.code)
+    if not ok:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "OTP_INVALID", "reason": reason, "message": "Invalid or expired code."},
+        )
+    db.refresh(user)
+    return {
+        "ok": True,
+        "email_verified": True,
+        "gate_token": _issue_gate_token(db, user, rotate=False),
+    }
 
 
 def _lock_session_writes(db: Session, user_id: str) -> None:

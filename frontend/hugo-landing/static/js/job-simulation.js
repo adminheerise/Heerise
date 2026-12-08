@@ -1855,6 +1855,7 @@ function renderHome() {
   updateTopBar(1);
   app.innerHTML = `
     <section class="page-header" style="text-align:center; max-width:760px; margin:16px auto 32px;">
+      <p class="hero-title" style="margin-bottom:12px;">Welcome to Harvus</p>
       <h1 class="hero-title">Get Ready for the Job You Want</h1>
     </section>
 

@@ -5756,6 +5756,7 @@ body {
     display: block;
     width: fit-content;
     margin-bottom: 12px;
+    padding-inline-end: 0.065em;
     font-family: var(--home-heading-font);
     font-size: clamp(52px, 10vw, 136px);
     font-weight: 900;
@@ -5848,6 +5849,7 @@ body {
 }
 
 .home-career-experience h2,
+.home-career-experience-cta,
 .home-career-experience-list {
     max-width: 1120px;
     margin-inline: auto;
@@ -5861,6 +5863,53 @@ body {
     font-size: clamp(32px, 5vw, 64px);
     letter-spacing: -0.035em;
     text-wrap: balance;
+}
+
+.home-career-experience-cta {
+    margin-bottom: clamp(24px, 3vw, 40px);
+    text-align: center;
+}
+
+.home-career-engines {
+    max-width: 920px;
+    margin: clamp(40px, 7vw, 88px) auto 0;
+    font-family: var(--home-body-font);
+}
+
+.home-career-engines > p {
+    margin: 0 0 clamp(18px, 3vw, 32px);
+    color: #173957;
+    font-size: clamp(20px, 2.6vw, 34px);
+    text-wrap: balance;
+}
+
+.home-career-engines > p strong {
+    color: #164d88;
+}
+
+.home-career-engines ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    border-bottom: 1px solid #dce6f2;
+}
+
+.home-career-engines li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px 24px;
+    padding-block: clamp(16px, 2.5vw, 28px);
+    border-top: 1px solid #dce6f2;
+    font-family: var(--home-heading-font);
+    font-size: clamp(18px, 2.3vw, 27px);
+}
+
+.home-career-engines li span {
+    min-width: 7rem;
+    color: #164d88;
+    font-size: clamp(18px, 2vw, 22px);
+    font-weight: 700;
 }
 
 .home-career-experience-list {
@@ -5981,11 +6030,25 @@ body {
     box-shadow: 0 10px 24px rgba(1, 31, 91, 0.22);
 }
 
+.home-simulation-cta-btn:focus {
+    outline: none;
+}
+
 .home-simulation-cta-btn:hover,
-.home-simulation-cta-btn:focus-visible {
+.home-simulation-cta-btn:focus {
     color: #fff;
     text-decoration: none;
+}
+
+.home-simulation-cta-btn:hover,
+.home-simulation-cta-btn:focus-visible {
     filter: brightness(1.06);
+}
+
+.home-career-experience-cta .home-simulation-cta-btn {
+    margin-top: 0;
+    background: linear-gradient(100deg, #842cdb, #4258bf 52%, #087b96);
+    box-shadow: 0 8px 22px rgba(66, 88, 191, 0.24);
 }
 
 .home-simulation-cta-btn:focus-visible {

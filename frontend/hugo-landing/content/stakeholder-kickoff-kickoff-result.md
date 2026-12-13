@@ -3,7 +3,7 @@ title = "Kick-off Call — Result"
 id = "stakeholder-kickoff-kickoff-result"
 url = "/acc/stakeholder-kickoff/kickoff/result/"
 type = "page"
-draft = false
+draft = true
 no_footer = true
 no_navbar = true
 +++

@@ -164,3 +164,4 @@ backend/app/app.db
 # Ignore compiled swagger
 backend/app/openapi.json
 frontend/hugo-landing/public/
+frontend/harvus-hosting/public/

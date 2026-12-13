@@ -33,7 +33,7 @@
                 localStorage.setItem('refresh', data.refresh_token);
             }
             statusEl.textContent = 'Email verified! Logging you in...';
-            window.location.href = data.next || '/acc/';
+            window.location.href = data.next || '/career-simulation/';
         })
         .catch(function(err) {
             statusEl.textContent = 'Verification failed.';

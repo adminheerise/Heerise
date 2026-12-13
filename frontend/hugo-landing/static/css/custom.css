@@ -315,12 +315,14 @@ h6 { font-size: 16px; font-weight: 500; line-height: 1.5; }
     box-shadow: 0 6px 18px rgba(1, 31, 91, 0.22);
     font-family: var(--home-heading-font);
     font-weight: 700;
+    text-decoration: none;
 }
 
 .hero-cta:is(:hover, :focus-visible) {
     background: #edf5ff;
     color: #011f5b;
     box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.28);
+    text-decoration: none;
 }
 
 .home-page .hero-cta:focus-visible {
@@ -5873,12 +5875,13 @@ body {
 .home-career-engines {
     max-width: 920px;
     margin: clamp(40px, 7vw, 88px) auto 0;
-    font-family: var(--home-body-font);
+    font-family: var(--home-heading-font);
 }
 
 .home-career-engines > p {
     margin: 0 0 clamp(18px, 3vw, 32px);
     color: #173957;
+    font-family: var(--home-heading-font);
     font-size: clamp(20px, 2.6vw, 34px);
     text-wrap: balance;
 }
@@ -5896,9 +5899,9 @@ body {
 
 .home-career-engines li {
     display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 6px 24px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
     padding-block: clamp(16px, 2.5vw, 28px);
     border-top: 1px solid #dce6f2;
     font-family: var(--home-heading-font);
@@ -5906,8 +5909,8 @@ body {
 }
 
 .home-career-engines li span {
-    min-width: 7rem;
     color: #164d88;
+    font-family: var(--home-heading-font);
     font-size: clamp(18px, 2vw, 22px);
     font-weight: 700;
 }

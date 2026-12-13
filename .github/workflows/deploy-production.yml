@@ -134,5 +134,10 @@ jobs:
         working-directory: frontend/hugo-landing
         run: hugo --minify --baseURL "${{ env.HUGO_BASEURL }}"
 
+      - name: Build Harvus site
+        run: |
+          hugo --minify --baseURL "https://harvus.ai/" --destination "$RUNNER_TEMP/harvus-hugo" --source frontend/hugo-landing
+          python scripts/build_harvus_hosting.py --source "$RUNNER_TEMP/harvus-hugo"
+
       - name: Deploy Firebase Hosting
         run: npx firebase-tools@13.8.0 deploy --only hosting --project ${{ env.GCP_PROJECT_ID }} --non-interactive

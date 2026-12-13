@@ -43,11 +43,12 @@ pluralizelisttitles = false
 #   url        = "/about/"
 #   weight     = 2
 
-[[menu.main]]
-  name       = "AI CAREER CO-PILOT"
-  identifier = "menu.acc"
-  url        = "/acc/"
-  weight     = 3
+# ACC / Lumina public entry hidden
+# [[menu.main]]
+#   name       = "AI CAREER CO-PILOT"
+#   identifier = "menu.acc"
+#   url        = "/acc/"
+#   weight     = 3
 
 [[menu.main]]
   name       = "SERVICE"
@@ -76,28 +77,31 @@ pluralizelisttitles = false
   weight     = 5
 
 [[menu.main]]
-  name       = "Try career sim"
-  identifier = "menu.try-career-sim"
-  url        = ""
+  name       = "Try Harvus"
+  identifier = "menu.try-harvus"
+  url        = "https://harvus.ai/"
   weight     = 6
+  [menu.main.params]
+    newtab = true
 
-  [[menu.main]]
-    name       = "Lumina"
-    identifier = "menu.try-career-sim.lumina"
-    parent     = "menu.try-career-sim"
-    url        = "/acc/stakeholder-kickoff/register/"
-    weight     = 1
-    [menu.main.params]
-      newtab = true
-
-  [[menu.main]]
-    name       = "Career Simulation"
-    identifier = "menu.try-career-sim.simulation"
-    parent     = "menu.try-career-sim"
-    url        = "/career-simulation/"
-    weight     = 2
-    [menu.main.params]
-      newtab = true
+  # Lumina and Career Simulation submenu hidden
+  # [[menu.main]]
+  #   name       = "Lumina"
+  #   identifier = "menu.try-career-sim.lumina"
+  #   parent     = "menu.try-career-sim"
+  #   url        = "/acc/stakeholder-kickoff/register/"
+  #   weight     = 1
+  #   [menu.main.params]
+  #     newtab = true
+  #
+  # [[menu.main]]
+  #   name       = "Career Simulation"
+  #   identifier = "menu.try-career-sim.simulation"
+  #   parent     = "menu.try-career-sim"
+  #   url        = "/career-simulation/"
+  #   weight     = 2
+  #   [menu.main.params]
+  #     newtab = true
 
 # No topbar menu entries (new design has no top info bar)
 

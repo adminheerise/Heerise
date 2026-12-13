@@ -5,4 +5,5 @@ url = "/acc/stakeholder-kickoff/gap-analysis/"
 type = "page"
 no_footer = true
 no_navbar = true
+draft = true
 +++

@@ -1,5 +1,17 @@
 {
   "projects": {
     "default": "heeriseacademy"
+  },
+  "targets": {
+    "heeriseacademy": {
+      "hosting": {
+        "academy": [
+          "heeriseacademy"
+        ],
+        "harvus": [
+          "harvus"
+        ]
+      }
+    }
   }
 }

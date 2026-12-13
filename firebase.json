@@ -1,33 +1,90 @@
 {
-  "hosting": {
-    "public": "frontend/hugo-landing/public",
-    "ignore": [
-      "firebase.json",
-      "**/.*",
-      "**/node_modules/**"
-    ],
-    "rewrites": [
-      {
-        "source": "/api/**",
-        "run": {
-          "serviceId": "heerise-backend",
-          "region": "us-central1"
+  "hosting": [
+    {
+      "target": "academy",
+      "public": "frontend/hugo-landing/public",
+      "ignore": [
+        "firebase.json",
+        "**/.*",
+        "**/node_modules/**"
+      ],
+      "rewrites": [
+        {
+          "source": "/api/**",
+          "run": {
+            "serviceId": "heerise-backend",
+            "region": "us-central1"
+          }
         }
-      }
-    ],
-    "headers": [
-      {
-        "source": "**/*.@(css|js|png|jpg|jpeg|gif|svg|ico|woff|woff2)",
-        "headers": [{ "key": "Cache-Control", "value": "max-age=31536000,immutable" }]
-      },
-      {
-        "source": "**/favicon.ico",
-        "headers": [{ "key": "Cache-Control", "value": "max-age=3600, must-revalidate" }]
-      },
-      {
-        "source": "**/apple-touch-icon.png",
-        "headers": [{ "key": "Cache-Control", "value": "max-age=3600, must-revalidate" }]
-      }
-    ]
-  }
+      ],
+      "headers": [
+        {
+          "source": "**/*.@(css|js|png|jpg|jpeg|gif|svg|ico|woff|woff2)",
+          "headers": [{ "key": "Cache-Control", "value": "max-age=31536000,immutable" }]
+        },
+        {
+          "source": "**/favicon.ico",
+          "headers": [{ "key": "Cache-Control", "value": "max-age=3600, must-revalidate" }]
+        },
+        {
+          "source": "**/apple-touch-icon.png",
+          "headers": [{ "key": "Cache-Control", "value": "max-age=3600, must-revalidate" }]
+        }
+      ]
+    },
+    {
+      "target": "harvus",
+      "public": "frontend/harvus-hosting/public",
+      "ignore": [
+        "firebase.json",
+        "**/.*",
+        "**/node_modules/**"
+      ],
+      "redirects": [
+        {
+          "source": "/career-simulation",
+          "destination": "/",
+          "type": 301
+        },
+        {
+          "source": "/career-simulation/**",
+          "destination": "/",
+          "type": 301
+        },
+        {
+          "source": "/job-simulation",
+          "destination": "/",
+          "type": 301
+        },
+        {
+          "source": "/job-simulation/**",
+          "destination": "/",
+          "type": 301
+        }
+      ],
+      "rewrites": [
+        {
+          "source": "/api/**",
+          "run": {
+            "serviceId": "heerise-backend",
+            "region": "us-central1"
+          }
+        }
+      ],
+      "headers": [
+        {
+          "source": "**/*.@(css|js|png|jpg|jpeg|gif|svg|ico|woff|woff2)",
+          "headers": [{ "key": "Cache-Control", "value": "max-age=31536000,immutable" }]
+        },
+        {
+          "source": "**/favicon.ico",
+          "headers": [{ "key": "Cache-Control", "value": "max-age=3600, must-revalidate" }]
+        },
+        {
+          "source": "**/apple-touch-icon.png",
+          "headers": [{ "key": "Cache-Control", "value": "max-age=3600, must-revalidate" }]
+        }
+      ]
+    }
+  ]
 }

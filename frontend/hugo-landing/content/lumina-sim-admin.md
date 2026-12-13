@@ -6,4 +6,5 @@ type = "page"
 no_navbar = true
 no_footer = true
 description = "Lumina test user admin dashboard (admin key required)."
+draft = true
 +++
